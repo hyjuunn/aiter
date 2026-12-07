@@ -71,8 +71,9 @@ def unified_attention(
     (max_seqlen_q == 1) goes straight to Triton/Gluon unless
     AITER_UNIFIED_ATTN_PA_DECODE=1; explicit ``"flydsl"`` raises RuntimeError when
     declined. ``"triton"``/``"gluon"`` bypass FlyDSL. The Triton/Gluon fallback
-    supports causal attention only. Returns ``out`` written in place; with
-    ``skip_reduce`` the fallback may instead return unreduced segment buffers.
+    runs non-causal attention on its Triton kernels. Returns ``out`` written in
+    place; with ``skip_reduce`` the fallback may instead return unreduced segment
+    buffers.
 
     FlyDSL contract: q/k/v are float8_e4m3fn, out is bf16/f16, and the three
     descales are float32 with one element (0-dim is widened to [1]). Q/out are
@@ -119,8 +120,8 @@ def unified_attention(
     # Auto causal decode goes to the Triton/Gluon kernel: paired A/B showed FlyDSL
     # pa_decode slower on 33/35 uniform cells (up to 1.98x), and no sync-free host
     # quantity separates the skew batches where it wins (max_seqlen_k, num_seqs and
-    # table width are identical to the uniform cells). Non-causal decode has no
-    # Triton path, so it stays on FlyDSL. backend="flydsl" or
+    # table width are identical to the uniform cells). Non-causal decode was not
+    # part of that A/B, so it keeps trying FlyDSL first. backend="flydsl" or
     # AITER_UNIFIED_ATTN_PA_DECODE=1 sends causal decode to FlyDSL as well.
     auto_decode_to_triton = (
         backend is None
@@ -188,14 +189,6 @@ def unified_attention(
             raise RuntimeError(
                 "FlyDSL unified_attention backend is unavailable or does not support this configuration"
             )
-
-    # Explicit raise, not Triton's `assert causal`, which `python -O` strips and
-    # which would then apply causal masking to a non-causal call.
-    if not causal:
-        raise ValueError(
-            "FlyDSL declined this non-causal unified_attention call and the Triton "
-            "fallback only supports causal attention"
-        )
 
     from aiter.ops.triton.attention.unified_attention import (
         unified_attention as _triton_unified_attention,
