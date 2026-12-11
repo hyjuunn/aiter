@@ -89,6 +89,7 @@ _kernel_unified_attention_2d_repr = make_kernel_repr(
         "SPLIT_UNMASKED_LOOP",
         "K_WIDTH",
         "CAUSAL",
+        "MAX_MM_RANGES",
     ],
 )
 
@@ -111,6 +112,7 @@ kernel_unified_attention_3d_repr = make_kernel_repr(
         "IS_Q_FP8",
         "IS_KV_FP8",
         "CAUSAL",
+        "MAX_MM_RANGES",
     ],
 )
 
@@ -145,6 +147,8 @@ class AttentionConfig:
     SPLIT_UNMASKED_LOOP: tl.constexpr
     K_WIDTH: tl.constexpr
     CAUSAL: tl.constexpr
+    MAX_MM_RANGES: tl.constexpr
+    MM_PREFIX_CLAMP_SW: tl.constexpr
     SLOT_SIZE: tl.constexpr
     NUM_SLOTS: tl.constexpr
     NUM_SEGMENTS_PER_SEQ: tl.constexpr
@@ -174,6 +178,8 @@ class AttentionConfig:
         SPLIT_UNMASKED_LOOP,
         K_WIDTH,
         CAUSAL,
+        MAX_MM_RANGES,
+        MM_PREFIX_CLAMP_SW,
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
@@ -196,6 +202,8 @@ class AttentionConfig:
         self.SPLIT_UNMASKED_LOOP = tl.constexpr(SPLIT_UNMASKED_LOOP)
         self.K_WIDTH = tl.constexpr(K_WIDTH)
         self.CAUSAL = tl.constexpr(CAUSAL)
+        self.MAX_MM_RANGES = tl.constexpr(MAX_MM_RANGES)
+        self.MM_PREFIX_CLAMP_SW = tl.constexpr(MM_PREFIX_CLAMP_SW)
         # a shuffled tile is NUM_SLOTS slots of SLOT_SIZE keys, each within one page
         self.SLOT_SIZE = tl.constexpr(min(TILE_SIZE, BLOCK_SIZE))
         self.NUM_SLOTS = tl.constexpr(TILE_SIZE // min(TILE_SIZE, BLOCK_SIZE))
@@ -534,6 +542,8 @@ class AttentionProgram:
     tile_start: tl.tensor | tl.constexpr
     tile_end: tl.tensor
     unmasked_tile_end: tl.tensor | tl.constexpr
+    mm_last: tl.tensor | tl.constexpr
+    mm_len: tl.tensor | tl.constexpr
     qk_scale: tl.tensor | tl.constexpr
     softcap: tl.tensor | tl.constexpr
     v_descale: tl.tensor | tl.constexpr
@@ -558,6 +568,8 @@ class AttentionProgram:
         tile_start,
         tile_end,
         unmasked_tile_end,
+        mm_last,
+        mm_len,
         qk_scale,
         softcap,
         v_descale,
@@ -579,6 +591,8 @@ class AttentionProgram:
         self.tile_start = _as_field(tile_start)
         self.tile_end = tile_end
         self.unmasked_tile_end = _as_field(unmasked_tile_end)
+        self.mm_last = _as_field(mm_last)
+        self.mm_len = _as_field(mm_len)
         self.qk_scale = _as_field(qk_scale)
         self.softcap = _as_field(softcap)
         self.v_descale = _as_field(v_descale)
@@ -610,6 +624,9 @@ class AttentionProgram:
         alibi_slopes_ptr,
         qq_bias_ptr,
         qq_bias_stride_0,
+        mm_prefix_range_ptr,
+        num_mm_ranges,
+        seq_idx,
     ):
         # context length for this particular sequences
         context_len = seq_len - cur_batch_query_len
@@ -643,6 +660,41 @@ class AttentionProgram:
         if not cfg.CAUSAL:
             max_seq_prefix_len = seq_len
 
+        # Each row sees one key interval [mm_first, mm_last]: its causal keys,
+        # widened to the spans that hold the row.
+        mm_last = None
+        mm_len = None
+        if cfg.MAX_MM_RANGES > 0:
+            q_abs = context_len + query_pos
+            # All spans at once: a loop carrying row vectors here stops the K/V
+            # loads from vectorizing.
+            offs_r = tl.arange(0, cfg.MAX_MM_RANGES)
+            span_ptr = mm_prefix_range_ptr + (seq_idx * num_mm_ranges + offs_r) * 2
+            in_table = offs_r < num_mm_ranges
+            span_start = tl.load(span_ptr, mask=in_table, other=0)
+            span_end = tl.load(span_ptr + 1, mask=in_table, other=0)
+            in_span = (q_abs[:, None] >= span_start[None, :]) & (
+                q_abs[:, None] <= span_end[None, :]
+            )
+            mm_first = tl.min(
+                tl.where(in_span, span_start[None, :], q_abs[:, None]), axis=1
+            )
+            mm_last = tl.max(
+                tl.where(in_span, span_end[None, :], q_abs[:, None]), axis=1
+            )
+            # A span can reach past the written keys.
+            mm_last = tl.minimum(mm_last, seq_len - 1)
+            max_seq_prefix_len = tl.maximum(
+                max_seq_prefix_len, tl.max(mm_last, axis=0) + 1
+            )
+            if cfg.SLIDING_WINDOW > 0:
+                window_first = q_abs - cfg.SLIDING_WINDOW + 1
+                if cfg.MM_PREFIX_CLAMP_SW:
+                    mm_first = window_first
+                else:
+                    mm_first = tl.minimum(mm_first, window_first)
+                mm_len = mm_last - mm_first + 1
+
         # calculate the number of tiles that need to be processed to
         # cover the longest sequence prefix (due to causal masking, tiles beyond
         # this prefix can be skipped)
@@ -668,6 +720,11 @@ class AttentionProgram:
             if not cfg.CAUSAL:
                 # Extend the window to future keys.
                 last_allowed_key += cfg.SLIDING_WINDOW - 1
+            if cfg.MAX_MM_RANGES > 0:
+                first_allowed_key = tl.minimum(
+                    first_allowed_key, tl.min(mm_first, axis=0)
+                )
+                last_allowed_key = tl.maximum(last_allowed_key, tl.max(mm_last, axis=0))
             # Convert to tile indices and clamp
             tile_start = tl.maximum(0, first_allowed_key // cfg.TILE_SIZE)
             tile_end = tl.minimum((last_allowed_key // cfg.TILE_SIZE) + 1, num_tiles)
@@ -723,6 +780,8 @@ class AttentionProgram:
             tile_start,
             tile_end,
             unmasked_tile_end,
+            mm_last,
+            mm_len,
             qk_scale,
             softcap,
             v_descale,
@@ -760,6 +819,16 @@ class AttentionProgram:
             key_dist = self.context_len + self.query_pos[:, None] - seq_offset[None, :]
             mask = mask & (tl.abs(key_dist) < self.cfg.SLIDING_WINDOW)
         return mask
+
+    @triton.jit
+    def mm_prefix_mask(self, seq_offset):
+        # causal_mask, with each row's own interval end and length
+        key_dist = self.mm_last[:, None] - seq_offset[None, :]
+        if self.cfg.SLIDING_WINDOW > 0:
+            return key_dist.to(tl.uint32, bitcast=True) < self.mm_len[:, None].to(
+                tl.uint32, bitcast=True
+            )
+        return key_dist >= 0
 
     @triton.jit
     def apply_mask_qk(self, S, seq_offset, seq_mask):
@@ -942,7 +1011,9 @@ def attention_loop(
         V = kv_loader.load_v(v_load, pgm.q.dtype)
         # position-only, so it can overlap the QK dot
         if MASKED:
-            if cfg.CAUSAL:
+            if cfg.MAX_MM_RANGES > 0:
+                seq_mask = pgm.mm_prefix_mask(seq_offset)
+            elif cfg.CAUSAL:
                 seq_mask = pgm.causal_mask(seq_offset)
             else:
                 seq_mask = pgm.noncausal_mask(seq_offset)
@@ -1023,6 +1094,10 @@ def kernel_unified_attention(
     num_stages: tl.constexpr = 2,  # int
     IS_Q_FP8: tl.constexpr = False,  # bool
     IS_KV_FP8: tl.constexpr = False,  # bool
+    mm_prefix_range_ptr=None,  # [num_seqs, num_mm_ranges, 2] int32, inclusive spans
+    num_mm_ranges=None,  # int
+    MAX_MM_RANGES: tl.constexpr = 0,  # int, power of 2; 0 without spans
+    MM_PREFIX_CLAMP_SW: tl.constexpr = False,  # bool
 ):
     """Paged attention, one program per (query block, kv head[, segment]).
 
@@ -1040,6 +1115,13 @@ def kernel_unified_attention(
     tl.static_assert(
         not (SPLIT_UNMASKED_LOOP and SLIDING_WINDOW > 0),
         "SPLIT_UNMASKED_LOOP does not support sliding-window attention",
+    )
+    tl.static_assert(
+        MAX_MM_RANGES == 0
+        or MM_PREFIX_CLAMP_SW
+        or SLIDING_WINDOW <= 0
+        or NUM_SEGMENTS_PER_SEQ == 1,
+        "the sliding-window split does not cover an unclamped mm_prefix span",
     )
     tl.static_assert(
         GRID_3D or NUM_SEGMENTS_PER_SEQ == 1,
@@ -1079,6 +1161,8 @@ def kernel_unified_attention(
         SPLIT_UNMASKED_LOOP,
         K_WIDTH,
         CAUSAL,
+        MAX_MM_RANGES,
+        MM_PREFIX_CLAMP_SW,
         NUM_SEGMENTS_PER_SEQ,
         stride_k_cache_3,
         stride_v_cache_3,
@@ -1209,6 +1293,9 @@ def kernel_unified_attention(
         alibi_slopes_ptr,
         qq_bias_ptr,
         qq_bias_stride_0,
+        mm_prefix_range_ptr,
+        num_mm_ranges,
+        seq_idx,
     )
 
     kv_loader = KVLoader(
